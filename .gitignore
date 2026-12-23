@@ -10,3 +10,4 @@ public/uploads/*
 public/references_2.0/*.png
 .vercel
 .env*
+supabase/.temp
