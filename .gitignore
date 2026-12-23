@@ -8,3 +8,5 @@ public/uploads/*
 
 # Original 2.0 reference collages (~150MB source files) — only generated thumbs/ and large/ ship
 public/references_2.0/*.png
+.vercel
+.env*

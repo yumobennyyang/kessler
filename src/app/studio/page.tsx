@@ -2,9 +2,34 @@
 
 import { useState, useRef, useCallback, useEffect, useMemo } from "react";
 import { makeRefTokenRegex } from "@/lib/refTokens";
+import { compressPhoto } from "@/lib/compressPhoto";
+import NewGroupModal, { CreatedGroup } from "@/components/NewGroupModal";
 
-const REF_COUNT = 30;
+const BUILTIN_REF_COUNT = 30; // keep in sync with src/lib/studioRefs.ts
 const MAX_SLOTS = 9;
+
+interface RefItem {
+    number: number;
+    thumbUrl: string;
+    largeUrl: string;
+}
+
+const BUILTIN_REFS: RefItem[] = Array.from({ length: BUILTIN_REF_COUNT }, (_, i) => ({
+    number: i + 1,
+    thumbUrl: `/references_2.0/thumbs/${i + 1}.jpg`,
+    largeUrl: `/references_2.0/large/${i + 1}.jpg`,
+}));
+
+// Delete tokens for groups created in this browser, keyed by group number
+const GROUP_TOKENS_KEY = "kessler-group-tokens";
+
+function loadGroupTokens(): Record<number, string> {
+    try {
+        return JSON.parse(localStorage.getItem(GROUP_TOKENS_KEY) ?? "{}");
+    } catch {
+        return {};
+    }
+}
 
 const ASPECT_RATIOS = [
     { label: "16:9", sublabel: "Landscape", value: "16:9" },
@@ -30,37 +55,6 @@ const COST: Record<ResolutionValue, Record<DurationValue, string>> = {
 };
 
 const MAX_SUBJECT_PHOTOS = 6; // must match MAX_FILES in /api/subject/upload
-
-const PHOTO_MAX_EDGE = 1280;
-const PHOTO_MAX_BYTES = 500_000;
-
-async function compressSubjectPhoto(file: File): Promise<File> {
-    try {
-        const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
-        const scale = Math.min(1, PHOTO_MAX_EDGE / Math.max(bitmap.width, bitmap.height));
-        if (scale === 1 && file.size <= PHOTO_MAX_BYTES) {
-            bitmap.close();
-            return file;
-        }
-        const canvas = document.createElement("canvas");
-        canvas.width = Math.round(bitmap.width * scale);
-        canvas.height = Math.round(bitmap.height * scale);
-        const ctx = canvas.getContext("2d");
-        if (!ctx) {
-            bitmap.close();
-            return file;
-        }
-        ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-        bitmap.close();
-        const blob = await new Promise<Blob | null>((resolve) =>
-            canvas.toBlob(resolve, "image/jpeg", 0.82)
-        );
-        if (!blob || blob.size >= file.size) return file;
-        return new File([blob], file.name.replace(/\.\w+$/, "") + ".jpg", { type: "image/jpeg" });
-    } catch {
-        return file;
-    }
-}
 
 interface Generation {
     taskId: string;
@@ -127,6 +121,11 @@ export default function StudioPage() {
     const [isGenerating, setIsGenerating] = useState(false);
     const [zoomed, setZoomed] = useState<number | null>(null);
 
+    const [customGroups, setCustomGroups] = useState<RefItem[]>([]);
+    const [groupsEnabled, setGroupsEnabled] = useState(false);
+    const [groupTokens, setGroupTokens] = useState<Record<number, string>>({});
+    const [showNewGroup, setShowNewGroup] = useState(false);
+
     const fileInputRef = useRef<HTMLInputElement>(null);
     const uploadSeqRef = useRef(0);
     const dragDepthRef = useRef(0);
@@ -137,6 +136,50 @@ export default function StudioPage() {
     const usedSlots = selected.length + (subjectActive ? 1 : 0);
     const slotsFull = usedSlots >= MAX_SLOTS;
     const selectedSet = useMemo(() => new Set(selected), [selected]);
+    const refs = useMemo(() => [...BUILTIN_REFS, ...customGroups], [customGroups]);
+    const refByNumber = useMemo(() => new Map(refs.map((r) => [r.number, r])), [refs]);
+
+    // Load user-created groups from Supabase (via /api/groups)
+    useEffect(() => {
+        setGroupTokens(loadGroupTokens());
+        fetch("/api/groups")
+            .then((r) => r.json())
+            .then((data) => {
+                setGroupsEnabled(Boolean(data.enabled));
+                setCustomGroups(
+                    (data.groups ?? []).map((g: CreatedGroup) => ({
+                        number: g.number,
+                        thumbUrl: g.thumbUrl,
+                        largeUrl: g.imageUrl,
+                    }))
+                );
+            })
+            .catch(() => { /* built-ins still work */ });
+    }, []);
+
+    const handleGroupCreated = (group: CreatedGroup, deleteToken: string) => {
+        setCustomGroups((prev) => [...prev, { number: group.number, thumbUrl: group.thumbUrl, largeUrl: group.imageUrl }]);
+        const tokens = { ...loadGroupTokens(), [group.number]: deleteToken };
+        localStorage.setItem(GROUP_TOKENS_KEY, JSON.stringify(tokens));
+        setGroupTokens(tokens);
+        setShowNewGroup(false);
+        // Select it right away if there's room
+        setSelected((prev) => (prev.length + (subjectActive ? 1 : 0) < MAX_SLOTS ? [...prev, group.number] : prev));
+    };
+
+    const deleteGroup = async (number: number) => {
+        const token = groupTokens[number];
+        if (!token) return;
+        const res = await fetch(`/api/groups/${number}`, { method: "DELETE", headers: { "x-delete-token": token } });
+        if (!res.ok && res.status !== 404) return;
+        setCustomGroups((prev) => prev.filter((g) => g.number !== number));
+        setSelected((prev) => prev.filter((n) => n !== number));
+        setZoomed((z) => (z === number ? null : z));
+        const tokens = loadGroupTokens();
+        delete tokens[number];
+        localStorage.setItem(GROUP_TOKENS_KEY, JSON.stringify(tokens));
+        setGroupTokens(tokens);
+    };
 
     // Numbers mentioned in the prompt but not selected — they'd read as plain text
     const unselectedMentions = useMemo(() => {
@@ -145,10 +188,20 @@ export default function StudioPage() {
         let m: RegExpExecArray | null;
         while ((m = re.exec(prompt)) !== null) {
             const num = parseInt(m[1], 10);
-            if (num >= 1 && num <= REF_COUNT && !selectedSet.has(num)) found.add(num);
+            if (refByNumber.has(num) && !selectedSet.has(num)) found.add(num);
         }
         return [...found].sort((a, b) => a - b);
-    }, [prompt, selectedSet]);
+    }, [prompt, selectedSet, refByNumber]);
+
+    // Step through the full list (built-in + custom) from the zoomed reference
+    const stepZoom = useCallback((dir: 1 | -1) => {
+        setZoomed((z) => {
+            if (z === null) return z;
+            const i = refs.findIndex((r) => r.number === z);
+            if (i === -1) return z;
+            return refs[(i + dir + refs.length) % refs.length].number;
+        });
+    }, [refs]);
 
     const toggleRef = (n: number) => {
         setSelected((prev) => {
@@ -163,12 +216,12 @@ export default function StudioPage() {
         if (zoomed === null) return;
         const onKey = (e: KeyboardEvent) => {
             if (e.key === "Escape") setZoomed(null);
-            else if (e.key === "ArrowRight") setZoomed((z) => (z === null ? z : (z % REF_COUNT) + 1));
-            else if (e.key === "ArrowLeft") setZoomed((z) => (z === null ? z : ((z + REF_COUNT - 2) % REF_COUNT) + 1));
+            else if (e.key === "ArrowRight") stepZoom(1);
+            else if (e.key === "ArrowLeft") stepZoom(-1);
         };
         window.addEventListener("keydown", onKey);
         return () => window.removeEventListener("keydown", onKey);
-    }, [zoomed]);
+    }, [zoomed, stepZoom]);
 
     const syncScroll = () => {
         if (backdropRef.current && textareaRef.current) {
@@ -267,7 +320,7 @@ export default function StudioPage() {
                 : null
         );
         setIsUploadingSubject(true);
-        const compressed = await Promise.all(images.slice(0, room).map(compressSubjectPhoto));
+        const compressed = await Promise.all(images.slice(0, room).map(compressPhoto));
         const next = [
             ...subjectFiles,
             ...compressed.map((file) => ({ file, previewUrl: URL.createObjectURL(file) })),
@@ -365,6 +418,7 @@ export default function StudioPage() {
                     Pick up to {MAX_SLOTS} images ({MAX_SLOTS - 1} references + 1 uploaded subject, or {MAX_SLOTS} references).
                     Use a reference by mentioning its number in the prompt — as a texture (&ldquo;a mountain with texture 4&rdquo;)
                     or as an object placed in the world (&ldquo;a world full of 8 extruding from the ground&rdquo;).
+                    Missing something? Add a <span className="text-[var(--text)]">New group</span> of your own photos — it gets a number everyone can use.
                 </p>
             </div>
 
@@ -381,7 +435,7 @@ export default function StudioPage() {
                     </p>
                 </div>
                 <div className="columns-2 gap-2 sm:columns-3 md:columns-4">
-                    {Array.from({ length: REF_COUNT }, (_, i) => i + 1).map((n) => {
+                    {refs.map(({ number: n, thumbUrl }) => {
                         const isSelected = selectedSet.has(n);
                         const isDimmed = !isSelected && slotsFull;
                         return (
@@ -403,7 +457,7 @@ export default function StudioPage() {
                                 }`}
                             >
                                 <img
-                                    src={`/references_2.0/thumbs/${n}.jpg`}
+                                    src={thumbUrl}
                                     alt={`Reference ${n}`}
                                     loading="lazy"
                                     className={`w-full h-auto transition-opacity ${isDimmed ? "opacity-25" : ""}`}
@@ -437,6 +491,17 @@ export default function StudioPage() {
                             </div>
                         );
                     })}
+                    {groupsEnabled && (
+                        <button
+                            onClick={() => setShowNewGroup(true)}
+                            className="mb-2 flex aspect-square w-full break-inside-avoid flex-col items-center justify-center gap-1.5 rounded-lg border border-dashed border-[var(--border-hover)] text-[var(--text-muted)] transition-colors hover:border-black hover:text-[var(--text)]"
+                        >
+                            <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                                <path strokeLinecap="round" strokeLinejoin="round" d="M12 5v14M5 12h14" />
+                            </svg>
+                            <span className="text-xs">New group</span>
+                        </button>
+                    )}
                 </div>
                 {selected.length > 0 && (
                     <div className="mt-3 flex flex-wrap items-center gap-1.5">
@@ -730,7 +795,7 @@ export default function StudioPage() {
                 >
                     <div className="relative flex max-h-full flex-col items-center" onClick={(e) => e.stopPropagation()}>
                         <img
-                            src={`/references_2.0/large/${zoomed}.jpg`}
+                            src={refByNumber.get(zoomed)?.largeUrl}
                             alt={`Reference ${zoomed}`}
                             className="max-h-[82vh] w-auto max-w-[88vw] rounded-xl"
                         />
@@ -751,13 +816,21 @@ export default function StudioPage() {
                             >
                                 {selectedSet.has(zoomed) ? "✓ Selected — remove" : slotsFull ? "All slots used" : "Select"}
                             </button>
+                            {groupTokens[zoomed] && (
+                                <button
+                                    onClick={() => deleteGroup(zoomed)}
+                                    className="rounded-lg px-3 py-1.5 text-xs text-white/70 transition-colors hover:bg-white/10 hover:text-white"
+                                >
+                                    Delete group
+                                </button>
+                            )}
                             <span className="text-xs text-white/50">← → to browse · Esc to close</span>
                         </div>
                     </div>
 
                     {/* Prev / next */}
                     <button
-                        onClick={(e) => { e.stopPropagation(); setZoomed(((zoomed + REF_COUNT - 2) % REF_COUNT) + 1); }}
+                        onClick={(e) => { e.stopPropagation(); stepZoom(-1); }}
                         aria-label="Previous reference"
                         className="absolute left-4 top-1/2 -translate-y-1/2 flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/25"
                     >
@@ -766,7 +839,7 @@ export default function StudioPage() {
                         </svg>
                     </button>
                     <button
-                        onClick={(e) => { e.stopPropagation(); setZoomed((zoomed % REF_COUNT) + 1); }}
+                        onClick={(e) => { e.stopPropagation(); stepZoom(1); }}
                         aria-label="Next reference"
                         className="absolute right-4 top-1/2 -translate-y-1/2 flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/25"
                     >
@@ -784,6 +857,10 @@ export default function StudioPage() {
                         </svg>
                     </button>
                 </div>
+            )}
+
+            {showNewGroup && (
+                <NewGroupModal onClose={() => setShowNewGroup(false)} onCreated={handleGroupCreated} />
             )}
         </div>
     );

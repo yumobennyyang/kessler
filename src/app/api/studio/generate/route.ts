@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { STUDIO_REF_COUNT, STUDIO_REF_URLS } from "@/lib/studioRefs";
+import { getGroupImageUrls } from "@/lib/refGroups";
 import { makeRefTokenRegex } from "@/lib/refTokens";
 
 const REPLICATE_API_TOKEN = process.env.REPLICATE_API_TOKEN;
@@ -73,8 +74,8 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: "Prompt is required" }, { status: 400 });
     }
 
-    if (!Array.isArray(refNumbers) || refNumbers.some((n) => !Number.isInteger(n) || n < 1 || n > STUDIO_REF_COUNT)) {
-        return NextResponse.json({ error: `refNumbers must be integers between 1 and ${STUDIO_REF_COUNT}` }, { status: 400 });
+    if (!Array.isArray(refNumbers) || refNumbers.some((n) => !Number.isInteger(n) || n < 1)) {
+        return NextResponse.json({ error: "refNumbers must be positive integers" }, { status: 400 });
     }
 
     const uniqueRefs = [...new Set(refNumbers)].sort((a, b) => a - b);
@@ -89,6 +90,26 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: "Select at least one reference (or add a subject image)" }, { status: 400 });
     }
 
+    // Built-in references are 1–STUDIO_REF_COUNT; anything higher is a user-created group in Supabase.
+    const urlByNumber = new Map<number, string>();
+    const customNumbers: number[] = [];
+    for (const n of uniqueRefs) {
+        if (n <= STUDIO_REF_COUNT) urlByNumber.set(n, STUDIO_REF_URLS[n]);
+        else customNumbers.push(n);
+    }
+    if (customNumbers.length > 0) {
+        try {
+            for (const [n, url] of await getGroupImageUrls(customNumbers)) urlByNumber.set(n, url);
+        } catch (err) {
+            console.error("Group lookup error:", err);
+            return NextResponse.json({ error: "Could not load custom groups" }, { status: 502 });
+        }
+    }
+    const missing = uniqueRefs.filter((n) => !urlByNumber.has(n));
+    if (missing.length > 0) {
+        return NextResponse.json({ error: `Unknown reference${missing.length > 1 ? "s" : ""}: ${missing.join(", ")}` }, { status: 400 });
+    }
+
     const resolvedAspectRatio = VALID_ASPECT_RATIOS.includes(aspectRatio) ? aspectRatio : "16:9";
     const resolvedResolution = VALID_RESOLUTIONS.includes(resolution) ? resolution : "1080p";
     const resolvedDuration = VALID_DURATIONS.includes(duration) ? duration : 5;
@@ -99,7 +120,7 @@ export async function POST(request: NextRequest) {
     const subjectSlot = subjectImageUrl ? uniqueRefs.length + 1 : null;
 
     const referenceImages = [
-        ...uniqueRefs.map((n) => STUDIO_REF_URLS[n]),
+        ...uniqueRefs.map((n) => urlByNumber.get(n)!),
         ...(subjectImageUrl ? [subjectImageUrl] : []),
     ];
 
