@@ -90,7 +90,7 @@ export default function NewGroupModal({
                 <p className="text-[10px] tracking-widest uppercase text-[var(--text-muted)] mb-1">New reference group</p>
                 <p className="text-xs text-[var(--text-muted)] leading-relaxed mb-5">
                     Add photos of one material, texture, or object — different angles and lighting help.
-                    They&rsquo;re combined into a single collage that everyone can use by its number.
+                    They&rsquo;re combined into a single collage.
                 </p>
 
                 <label className="block text-[10px] tracking-widest uppercase text-[var(--text-muted)] mb-1.5">
