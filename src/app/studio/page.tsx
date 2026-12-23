@@ -418,7 +418,6 @@ export default function StudioPage() {
                     Pick up to {MAX_SLOTS} images ({MAX_SLOTS - 1} references + 1 uploaded subject, or {MAX_SLOTS} references).
                     Use a reference by mentioning its number in the prompt — as a texture (&ldquo;a mountain with texture 4&rdquo;)
                     or as an object placed in the world (&ldquo;a world full of 8 extruding from the ground&rdquo;).
-                    Missing something? Add a <span className="text-[var(--text)]">New group</span> of your own photos — it gets a number everyone can use.
                 </p>
             </div>
 
